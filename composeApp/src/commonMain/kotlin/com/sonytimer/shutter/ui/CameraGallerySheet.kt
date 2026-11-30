@@ -225,9 +225,9 @@ fun CameraGalleryOverlay(
                         GalleryEmptyOrErrorView(
                             title = "相机中暂无照片",
                             message = if (galleryState.activeTransport == PtpTransportMode.WIFI_PTP_IP) {
-                                "若处于电脑遥控模式，请确认相机存储卡内有 JPG 照片，或在「电脑遥控设置 → 静止影像保存目的地」中开启「目的地+相机」，新拍照片会自动出现。"
+                                "Wi-Fi「电脑遥控」模式支持回看本次刚拍的照片。若刚拍完未显示，请在相机 MENU → 网络 → 连接 → 电脑遥控设置 → 静止影像保存目的地 设为「PC+相机」或「仅PC」；浏览存储卡历史照片请切至 USB 有线模式。"
                             } else {
-                                "未在存储卡中发现照片。请确认相机 USB 连接模式为「MTP」或「电脑遥控」，并插入存储卡。"
+                                "未在存储卡中发现照片。请确认相机 MENU → 设置 → USB → USB连接模式 为「影像传输(MTP)」，USB LUN 设置为「单一」，且存储卡内有照片。"
                             },
                             primaryActionLabel = "刷新列表",
                             onPrimaryAction = onRefresh,

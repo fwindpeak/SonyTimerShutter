@@ -96,6 +96,8 @@ class AndroidSonyBleController(
     private var cccdWriteTimedOut: Boolean = false
     @Volatile
     private var skipCccdOnNextConnect: Boolean = false
+    @Volatile
+    private var isSilentAutoConnect: Boolean = false
 
     private val serviceUuid = UUID.fromString(SonyBleProtocol.SERVICE_REMOTE_CONTROL_UUID)
     private val commandUuid = UUID.fromString(SonyBleProtocol.CHAR_REMOTE_COMMAND_UUID)
@@ -189,13 +191,20 @@ class AndroidSonyBleController(
             val camName = gatt.device.name ?: "Sony Camera"
             Log.d(TAG, "onConnectionStateChange: status=$status newState=$newState bondState=${gatt.device.bondState}")
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                val silent = isSilentAutoConnect
+                isSilentAutoConnect = false
                 closeGattInternal()
-                _connectionState.value = BleConnectionState.Error("连接断开 (status=$status)")
+                _connectionState.value = if (silent) {
+                    BleConnectionState.Disconnected
+                } else {
+                    BleConnectionState.Error("连接断开 (status=$status)")
+                }
                 return
             }
 
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    isSilentAutoConnect = false
                     _connectionState.value = BleConnectionState.Connecting(camName)
                     connectionJob?.cancel()
                     connectionJob = scope.launch {
@@ -396,6 +405,35 @@ class AndroidSonyBleController(
         }
     }
 
+    override fun autoConnectBonded(preferredAddress: String?) {
+        if (!hasBlePermissions()) return
+        val adapter = bluetoothAdapter ?: return
+        if (!adapter.isEnabled) return
+        if (activeGatt != null) return
+        if (_connectionState.value is BleConnectionState.Connected ||
+            _connectionState.value is BleConnectionState.Connecting ||
+            _connectionState.value is BleConnectionState.Pairing
+        ) {
+            return
+        }
+
+        val bonded = adapter.bondedDevices.orEmpty()
+        if (bonded.isEmpty()) return
+
+        val target = preferredAddress
+            ?.takeIf { it.isNotBlank() }
+            ?.let { addr -> bonded.firstOrNull { it.address.equals(addr, ignoreCase = true) } }
+            ?: bonded.firstOrNull { isLikelySonyCameraName(it.name.orEmpty()) }
+            ?: return
+
+        Log.d(TAG, "Auto-connecting to bonded Sony camera: ${target.name} (${target.address})")
+        skipCccdOnNextConnect = false
+        preferredWriteType = null
+        cccdWriteTimedOut = false
+        isSilentAutoConnect = true
+        connectGattInternal(target, autoConnect = true, updateState = false)
+    }
+
     override fun connect(camera: DiscoveredCamera) {
         if (!hasBlePermissions()) {
             onPermissionsMissing()
@@ -407,6 +445,7 @@ class AndroidSonyBleController(
         }
 
         stopScan()
+        isSilentAutoConnect = false
         closeGattInternal()
         skipCccdOnNextConnect = false
         preferredWriteType = null
@@ -441,6 +480,7 @@ class AndroidSonyBleController(
     override fun disconnect() {
         pendingBondDevice = null
         skipCccdOnNextConnect = false
+        isSilentAutoConnect = false
         closeGattInternal()
         _connectionState.value = BleConnectionState.Disconnected
     }
@@ -933,13 +973,19 @@ class AndroidSonyBleController(
         }
     }
 
-    private fun connectGattInternal(device: BluetoothDevice) {
+    private fun connectGattInternal(
+        device: BluetoothDevice,
+        autoConnect: Boolean = false,
+        updateState: Boolean = true
+    ) {
         ensureBondReceiverRegistered()
         lastConnectedDevice = device
-        _connectionState.value = BleConnectionState.Connecting(device.name ?: "Sony Camera")
+        if (updateState) {
+            _connectionState.value = BleConnectionState.Connecting(device.name ?: "Sony Camera")
+        }
         activeGatt = device.connectGatt(
             appContext,
-            false,
+            autoConnect,
             gattCallback,
             BluetoothDevice.TRANSPORT_LE
         )

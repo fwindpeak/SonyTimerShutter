@@ -180,13 +180,32 @@ class ShutterTimerViewModel(
     private var galleryDownloadJob: Job? = null
     private val thumbnailSemaphore = Semaphore(1)
     private var cancelBurstAfterCurrentShot = false
+    private var userManuallyDisconnectedBle = false
+    private var userManuallyDisconnectedWifi = false
 
     init {
+        scope.launch {
+            var wasBleConnected = false
+            bleController.connectionState.collect { state ->
+                val isNowBle = state is BleConnectionState.Connected
+                if (state is BleConnectionState.Connected && !wasBleConnected) {
+                    userManuallyDisconnectedBle = false
+                    if (state.address.isNotBlank()) {
+                        preferences.setLastBleCameraAddress(state.address)
+                    }
+                    showTemporaryHint("蓝牙已连接 ${state.cameraName}", durationMs = 2_200L)
+                }
+                wasBleConnected = isNowBle
+            }
+        }
+
         scope.launch {
             var wasConnected = false
             liveViewController.connectionState.collect { state ->
                 val isNowConnected = state is LiveViewConnectionState.Connected
                 if (state is LiveViewConnectionState.Connected && !wasConnected) {
+                    userManuallyDisconnectedWifi = false
+                    preferences.setHasConnectedWifiBefore(true)
                     if (state.host.isNotBlank() && state.host != wifiConfigFlow.value.host) {
                         wifiConfigFlow.value = wifiConfigFlow.value.copy(host = state.host)
                         preferences.setWifiHost(state.host)
@@ -500,13 +519,35 @@ class ShutterTimerViewModel(
         bleController.stopScan()
     }
 
+    /**
+     * App 启动或回到前台时静默回连：
+     * 1. 已配对过的蓝牙相机（优先上次连接地址，其次系统已配对的索尼相机）
+     * 2. 曾经连接过的 Wi-Fi 实时预览相机（仅在当前处于未连接且非手动断开状态时静默探测）
+     */
+    fun autoConnectKnownDevices() {
+        if (!userManuallyDisconnectedBle &&
+            bleController.connectionState.value is BleConnectionState.Disconnected
+        ) {
+            val preferredAddr = preferences.getLastBleCameraAddress().takeIf { it.isNotBlank() }
+            bleController.autoConnectBonded(preferredAddress = preferredAddr)
+        }
+        if (!userManuallyDisconnectedWifi &&
+            preferences.hasConnectedWifiBefore() &&
+            liveViewController.connectionState.value is LiveViewConnectionState.Disconnected
+        ) {
+            liveViewController.autoConnectQuietly(preferredHost = wifiConfigFlow.value.host)
+        }
+    }
+
     fun onSelectCamera(camera: DiscoveredCamera) {
+        userManuallyDisconnectedBle = false
         bleController.stopScan()
         showCameraPickerFlow.value = false
         bleController.connect(camera)
     }
 
     fun onDisconnectCamera() {
+        userManuallyDisconnectedBle = true
         cancelCountdown(silent = true)
         bleController.disconnect()
         showCameraPickerFlow.value = false
@@ -533,11 +574,13 @@ class ShutterTimerViewModel(
     }
 
     fun autoConnectWifi() {
+        userManuallyDisconnectedWifi = false
         detectedGatewayIpFlow.value = liveViewController.detectWifiGatewayIp()
         liveViewController.autoConnect(preferredHost = wifiConfigFlow.value.host)
     }
 
     fun connectWifi(config: WifiCameraConfig) {
+        userManuallyDisconnectedWifi = false
         val sanitized = config.copy(
             host = config.host.trim(),
             sshUsername = config.sshUsername.trim()
@@ -551,6 +594,7 @@ class ShutterTimerViewModel(
     }
 
     fun disconnectWifi() {
+        userManuallyDisconnectedWifi = true
         if (bleController.connectionState.value !is BleConnectionState.Connected) {
             cancelCountdown(silent = true)
         }

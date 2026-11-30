@@ -50,10 +50,12 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -108,6 +110,11 @@ class AndroidSonyLiveViewController(
         "等待相机屏幕确认超时（60秒），请点击下方按钮重试"
     )
 
+    private data class CachedSdramShot(
+        val item: CameraPhotoItem,
+        val file: File
+    )
+
     private val appContext = context.applicationContext
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -118,8 +125,12 @@ class AndroidSonyLiveViewController(
     private val sessionGeneration = AtomicInteger(0)
     private val liveViewPaused = AtomicBoolean(false)
     private val sdramAvailable = AtomicBoolean(false)
-    private val contentsTransferActive = AtomicBoolean(false)
-    private val switchedToContentsSession = AtomicBoolean(false)
+    private val sdramCacheLock = Any()
+    private val cachedSdramShots = ArrayList<CachedSdramShot>()
+    private val nextSdramSyntheticHandle = AtomicInteger(-1000)
+    private val sdramCacheDir: File by lazy {
+        File(appContext.cacheDir, "wifi_recent_shots").apply { mkdirs() }
+    }
 
     override val mode: PtpTransportMode = PtpTransportMode.WIFI_PTP_IP
     override val isConnected: Boolean
@@ -167,14 +178,6 @@ class AndroidSonyLiveViewController(
         liveViewPaused.set(paused)
         if (paused) {
             _fps.value = 0
-        } else if (isConnected && (contentsTransferActive.get() || switchedToContentsSession.get())) {
-            scope.launch {
-                runCatching {
-                    commandMutex.withLock {
-                        exitContentsTransferModeLocked()
-                    }
-                }
-            }
         }
     }
 
@@ -196,6 +199,79 @@ class AndroidSonyLiveViewController(
             }
         }
         return null
+    }
+
+    override fun autoConnectQuietly(preferredHost: String?) {
+        if (_connectionState.value !is LiveViewConnectionState.Disconnected) return
+
+        val gen = sessionGeneration.incrementAndGet()
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            lifecycleMutex.withLock {
+                closeActiveResources()
+            }
+            if (!isActive || sessionGeneration.get() != gen) return@launch
+
+            try {
+                val wifiNetwork = connectivityManager?.let(::findWifiNetwork)
+                val subnets = collectLocalSubnets(wifiNetwork)
+                if (subnets.isEmpty() && wifiNetwork == null) return@launch
+
+                val gatewayIp = detectWifiGatewayIp()
+                val priorityHosts = SonyWifiDiscoveryPolicy.buildPriorityHosts(
+                    preferredHost = preferredHost,
+                    gatewayIp = gatewayIp
+                )
+                val priorityTargets = priorityHosts.map { host ->
+                    ProbeTarget(host = host, network = resolveNetworkForHost(host, subnets, wifiNetwork))
+                }
+
+                var endpoint = probeFirstReachable(
+                    targets = priorityTargets,
+                    timeoutMs = PRIORITY_PROBE_TIMEOUT_MS,
+                    concurrency = priorityTargets.size.coerceAtLeast(1)
+                )
+
+                if (endpoint == null && isActive && sessionGeneration.get() == gen) {
+                    val alreadyProbed = priorityHosts.toSet()
+                    val ssdpHosts = discoverViaSsdp().filter { it !in alreadyProbed }
+                    if (ssdpHosts.isNotEmpty()) {
+                        val ssdpTargets = ssdpHosts.map { host ->
+                            ProbeTarget(host = host, network = resolveNetworkForHost(host, subnets, wifiNetwork))
+                        }
+                        endpoint = probeFirstReachable(
+                            targets = ssdpTargets,
+                            timeoutMs = PRIORITY_PROBE_TIMEOUT_MS,
+                            concurrency = ssdpTargets.size.coerceAtLeast(1)
+                        )
+                    }
+                }
+
+                if (endpoint == null || !isActive || sessionGeneration.get() != gen) {
+                    endpoint?.let { runCatching { it.commandSocket.close() } }
+                    return@launch
+                }
+
+                establishPtpIpSession(
+                    host = endpoint.host,
+                    port = SonyPtpIpProtocol.DEFAULT_PORT,
+                    socketNetwork = endpoint.network,
+                    preConnectedCmdSocket = endpoint.commandSocket,
+                    viaSsh = false,
+                    gen = gen
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 静默自动重连失败时不弹出错误提示，静默回到未连接状态
+                if (sessionGeneration.get() == gen) {
+                    lifecycleMutex.withLock {
+                        closeActiveResources()
+                        _connectionState.value = LiveViewConnectionState.Disconnected
+                    }
+                }
+            }
+        }
     }
 
     override fun autoConnect(preferredHost: String?) {
@@ -415,6 +491,8 @@ class AndroidSonyLiveViewController(
                     }
                 }
             }
+        }.onSuccess {
+            schedulePostShutterSdramPoll(sessionGeneration.get())
         }
     }
 
@@ -424,48 +502,26 @@ class AndroidSonyLiveViewController(
         }
         runCatching {
             commandMutex.withLock {
-                // 尝试激活 Sony Contents Transfer 模式，使相机暴露存储卡（STORAGE_MEDIA_1: 0x00010001 等）
-                val realStorages = ensureContentsTransferActiveLocked()
-                val storagesToQuery = if (realStorages.isNotEmpty()) {
-                    realStorages
-                } else {
-                    queryStorageIdsLocked().filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
-                }
+                // 1. 若相机 SDRAM (0xFFFFC001) 中有刚拍的照片，安全抓取并缓存到本地（不发送 CloseSession 或 0x9212，避免破坏实时预览会话）
+                drainPendingSdramPhotosLocked(maxCount = 4)
+
+                // 2. 仅以只读方式查询是否已暴露真实存储卡（不中断当前 PC Remote 会话）
+                val realStorages = queryStorageIdsLocked()
+                    .filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
 
                 val collectedHandles = LinkedHashSet<Int>()
-                for (storageId in storagesToQuery) {
+                for (storageId in realStorages) {
                     collectCardHandlesLocked(storageId, collectedHandles)
                 }
 
                 val items = ArrayList<CameraPhotoItem>()
-                // 若相机在内存直传模式下有刚拍的照片（0xFFFFC001），优先置顶展示
-                if (sdramAvailable.get()) {
-                    val (sdramInfoRc, sdramInfoBytes) = executeOperation(
-                        SonyPtpIpProtocol.OP_GET_OBJECT_INFO,
-                        intArrayOf(SonyPtpIpProtocol.SDRAM_IMAGE_HANDLE)
-                    )
-                    if (sdramInfoRc == SonyPtpIpProtocol.RC_OK) {
-                        val info = SonyPtpIpProtocol.parseObjectInfo(sdramInfoBytes)
-                        items.add(
-                            CameraPhotoItem(
-                                handle = SonyPtpIpProtocol.SDRAM_IMAGE_HANDLE,
-                                transport = PtpTransportMode.WIFI_PTP_IP,
-                                filename = info?.filename.orEmpty(),
-                                formatCode = info?.objectFormat ?: SonyPtpIpProtocol.FORMAT_EXIF_JPEG,
-                                sizeBytes = info?.compressedSize ?: 0L,
-                                width = info?.imagePixWidth ?: 0,
-                                height = info?.imagePixHeight ?: 0,
-                                captureDate = info?.captureDate?.let(SonyPtpIpProtocol::formatCaptureDate).orEmpty(),
-                                isRaw = info != null && SonyPtpIpProtocol.isRawFormat(info.objectFormat, info.filename),
-                                isSdram = true,
-                                metadataLoaded = info != null
-                            )
-                        )
-                    }
+                synchronized(sdramCacheLock) {
+                    items.addAll(cachedSdramShots.map { it.item })
                 }
 
                 // 句柄倒序（最新拍摄排在最前面），延迟按需拉取 ObjectInfo 与缩略图
-                val reversed = collectedHandles.toList().asReversed().take(maxItems)
+                val remainingQuota = (maxItems - items.size).coerceAtLeast(0)
+                val reversed = collectedHandles.toList().asReversed().take(remainingQuota)
                 for (handle in reversed) {
                     items.add(
                         CameraPhotoItem(
@@ -478,7 +534,7 @@ class AndroidSonyLiveViewController(
                 }
 
                 val notice = if (collectedHandles.isEmpty()) {
-                    "当前相机在 Wi-Fi「电脑遥控」模式下未向主机开放存储卡目录（仅可查看本次刚拍照片）。如需浏览卡内全部历史照片（含 RAW 全尺寸 JPG 预览），请用 Type-C 线连接并将相机 USB 模式设为「MTP」。"
+                    "Wi-Fi「电脑遥控」模式支持回看本次刚拍的照片：请在相机 MENU → 网络 → 连接 → 电脑遥控设置 → 静止影像保存目的地 设为「PC+相机」或「仅PC」。如需浏览存储卡历史照片，请使用 USB「影像传输(MTP)」模式。"
                 } else {
                     null
                 }
@@ -488,6 +544,9 @@ class AndroidSonyLiveViewController(
     }
 
     override suspend fun getObjectInfo(item: CameraPhotoItem): Result<CameraPhotoItem> = withContext(Dispatchers.IO) {
+        findCachedSdramShot(item.handle)?.let { cached ->
+            return@withContext Result.success(cached.item)
+        }
         if (!isConnected) {
             return@withContext Result.failure(IllegalStateException("Wi-Fi 相机未连接"))
         }
@@ -517,6 +576,13 @@ class AndroidSonyLiveViewController(
     }
 
     override suspend fun getThumbnailBytes(item: CameraPhotoItem): Result<ByteArray> = withContext(Dispatchers.IO) {
+        findCachedSdramShot(item.handle)?.let { cached ->
+            if (!cached.item.isRaw && cached.file.exists()) {
+                return@withContext runCatching { cached.file.readBytes() }
+            }
+            // ARW 缓存文件交由上层通过 readPartialObject -> SonyArwParser 提取内嵌缩略图
+            return@withContext Result.failure(IOException("RAW 文件请通过内嵌预览提取缩略图"))
+        }
         if (!isConnected) {
             return@withContext Result.failure(IllegalStateException("Wi-Fi 相机未连接"))
         }
@@ -539,6 +605,11 @@ class AndroidSonyLiveViewController(
         offset: Long,
         maxBytes: Int
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        findCachedSdramShot(item.handle)?.let { cached ->
+            return@withContext runCatching {
+                readPartialFromLocalFile(cached.file, offset, maxBytes)
+            }
+        }
         if (!isConnected) {
             return@withContext Result.failure(IllegalStateException("Wi-Fi 相机未连接"))
         }
@@ -575,6 +646,29 @@ class AndroidSonyLiveViewController(
         destFile: File,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit
     ): Result<Long> = withContext(Dispatchers.IO) {
+        findCachedSdramShot(item.handle)?.let { cached ->
+            return@withContext runCatching {
+                val total = cached.file.length()
+                onProgress(0L, total)
+                FileInputStream(cached.file).use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buf = ByteArray(STREAM_BUFFER_SIZE)
+                        var copied = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            copied += n
+                            onProgress(copied, total)
+                        }
+                        output.flush()
+                        copied
+                    }
+                }
+            }.onFailure {
+                runCatching { if (destFile.exists()) destFile.delete() }
+            }
+        }
         if (!isConnected) {
             return@withContext Result.failure(IllegalStateException("Wi-Fi 相机未连接"))
         }
@@ -618,108 +712,145 @@ class AndroidSonyLiveViewController(
         return SonyPtpIpProtocol.parseUInt32Array(storageBytes).toList()
     }
 
+    private fun schedulePostShutterSdramPoll(gen: Int) {
+        scope.launch {
+            // 给相机写入 SDRAM 缓冲留出时间，轮询几次抓取刚拍照片（不影响实时预览）
+            val delaysMs = longArrayOf(650L, 900L, 1_200L)
+            for (waitMs in delaysMs) {
+                delay(waitMs)
+                if (!isActive || sessionGeneration.get() != gen || !isConnected) return@launch
+                val captured = runCatching {
+                    commandMutex.withLock {
+                        if (sessionGeneration.get() != gen || !isConnected) 0
+                        else drainPendingSdramPhotosLocked(maxCount = 2)
+                    }
+                }.getOrDefault(0)
+                if (captured > 0) return@launch
+            }
+        }
+    }
+
     /**
-     * 尝试让相机暴露真实存储卡（STORAGE_MEDIA_1 = 0x00010001 等）：
-     * 1. 若当前会话已暴露真实存储卡，直接返回；
-     * 2. 发送 SDIO_SetContentsTransferMode(HOST=2, ENABLE=1, 0) 激活主机选图；
-     * 3. 若仍未暴露真实存储卡，尝试 CloseSession -> SDIO_OpenSession(1, CONTENT_TRANSFER=1) -> SDIO_SetContentsTransferMode(2, 1, 0)；
-     *    若机身不支持（如纯 PC Remote 无媒体服务），立刻无缝恢复原 Remote 会话，不影响实时预览与快门。
+     * 安全探测并缓存相机 SDRAM (0xFFFFC001) 中刚拍的照片。
+     * 注意：索尼相机的 0xFFFFC001 属于读后即消费缓冲，因此一旦检测到就一次性流式保存到本地缓存文件，
+     * 后续缩略图、大图预览和下载均直接读取本地缓存，确保不会因二次读取失败而丢图。
      */
-    private suspend fun ensureContentsTransferActiveLocked(): List<Int> {
-        val initialReal = queryStorageIdsLocked().filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
-        if (initialReal.isNotEmpty()) return initialReal
-
-        // 第 1 步：直接在当前会话尝试开启 Contents Transfer Mode（双模式会话下立即可用）
-        val (modeRc, _) = executeOperation(
-            SonyPtpIpProtocol.OP_SDIO_SET_CONTENTS_TRANSFER_MODE,
-            intArrayOf(
-                SonyPtpIpProtocol.CONTENTS_SELECT_HOST,
-                SonyPtpIpProtocol.TRANSFER_MODE_ENABLE,
-                0
-            )
-        )
-        if (modeRc == SonyPtpIpProtocol.RC_OK) {
-            contentsTransferActive.set(true)
-            delay(180L)
-            val afterEnable = queryStorageIdsLocked().filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
-            if (afterEnable.isNotEmpty()) return afterEnable
-        }
-
-        // 第 2 步：若当前是纯 Remote 会话，尝试无缝切换为 CONTENT_TRANSFER (0x1) 会话
-        if (!switchedToContentsSession.get()) {
-            executeOperation(SonyPtpIpProtocol.OP_CLOSE_SESSION)
-            delay(80L)
-            val (ctOpenRc, _) = executeOperation(
-                SonyPtpIpProtocol.OP_SDIO_OPEN_SESSION,
-                intArrayOf(1, SonyPtpIpProtocol.FUNCTION_MODE_CONTENTS_TRANSFER)
-            )
-            val ctOpened = ctOpenRc == SonyPtpIpProtocol.RC_OK ||
-                ctOpenRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_SONY ||
-                ctOpenRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_STD
-
-            if (ctOpened) {
-                switchedToContentsSession.set(true)
-                performSdioHandshakeLocked()
-                val (ctModeRc, _) = executeOperation(
-                    SonyPtpIpProtocol.OP_SDIO_SET_CONTENTS_TRANSFER_MODE,
-                    intArrayOf(
-                        SonyPtpIpProtocol.CONTENTS_SELECT_HOST,
-                        SonyPtpIpProtocol.TRANSFER_MODE_ENABLE,
-                        0
-                    )
+    private fun drainPendingSdramPhotosLocked(maxCount: Int): Int {
+        var count = 0
+        repeat(maxCount) {
+            val captured = captureSingleSdramPhotoLocked() ?: return count
+            count++
+            _events.tryEmit(
+                PtpEvent.ObjectAdded(
+                    handle = captured.handle,
+                    transport = PtpTransportMode.WIFI_PTP_IP,
+                    isSdram = true
                 )
-                if (ctModeRc == SonyPtpIpProtocol.RC_OK) {
-                    contentsTransferActive.set(true)
+            )
+        }
+        return count
+    }
+
+    private fun captureSingleSdramPhotoLocked(): CameraPhotoItem? {
+        val (infoRc, infoBytes) = executeOperation(
+            SonyPtpIpProtocol.OP_GET_OBJECT_INFO,
+            intArrayOf(SonyPtpIpProtocol.SDRAM_IMAGE_HANDLE)
+        )
+        if (infoRc != SonyPtpIpProtocol.RC_OK || infoBytes.isEmpty()) {
+            sdramAvailable.set(false)
+            return null
+        }
+        val info = SonyPtpIpProtocol.parseObjectInfo(infoBytes) ?: return null
+        if (info.compressedSize <= 0L) return null
+
+        val syntheticHandle = nextSdramSyntheticHandle.getAndDecrement()
+        val isRaw = SonyPtpIpProtocol.isRawFormat(info.objectFormat, info.filename)
+        val ext = if (isRaw) "ARW" else "JPG"
+        val filename = info.filename.ifBlank { "SHOT_${-syntheticHandle}.$ext" }
+        val cacheFile = File(sdramCacheDir, "sdram_${System.currentTimeMillis()}_${-syntheticHandle}.$ext")
+
+        val sock = commandSocket
+        val prevTimeout = sock?.soTimeout ?: SOCKET_READ_TIMEOUT_MS
+        val writtenBytes = try {
+            sock?.soTimeout = ORIGINAL_DOWNLOAD_READ_TIMEOUT_MS
+            FileOutputStream(cacheFile).use { fos ->
+                BufferedOutputStream(fos, STREAM_BUFFER_SIZE).use { bos ->
+                    val (objRc, totalWritten) = executeOperationToStream(
+                        opCode = SonyPtpIpProtocol.OP_GET_OBJECT,
+                        params = intArrayOf(SonyPtpIpProtocol.SDRAM_IMAGE_HANDLE),
+                        outputStream = bos,
+                        expectedTotalHint = info.compressedSize,
+                        onProgress = { _, _ -> }
+                    )
+                    bos.flush()
+                    if (objRc != SonyPtpIpProtocol.RC_OK || totalWritten <= 0L) {
+                        runCatching { cacheFile.delete() }
+                        return null
+                    }
+                    totalWritten
                 }
-                delay(200L)
-                val afterSwitch = queryStorageIdsLocked().filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
-                if (afterSwitch.isNotEmpty()) return afterSwitch
-
-                // 仍无真实存储卡（说明此 Wi-Fi 服务本身禁用媒体服务器），立刻切回 Remote 会话保持连接健康
-                exitContentsTransferModeLocked()
-            } else {
-                // 机身拒绝 SDIO_OpenSession(1, 1)，立即重新打开 Remote 会话
-                reopenRemoteSessionLocked()
             }
+        } catch (_: Exception) {
+            runCatching { cacheFile.delete() }
+            return null
+        } finally {
+            runCatching { sock?.soTimeout = prevTimeout }
         }
 
-        return emptyList()
-    }
-
-    private suspend fun exitContentsTransferModeLocked() {
-        if (contentsTransferActive.compareAndSet(true, false)) {
-            runCatching {
-                executeOperation(
-                    SonyPtpIpProtocol.OP_SDIO_SET_CONTENTS_TRANSFER_MODE,
-                    intArrayOf(
-                        SonyPtpIpProtocol.CONTENTS_SELECT_HOST,
-                        SonyPtpIpProtocol.TRANSFER_MODE_DISABLE,
-                        0
-                    )
-                )
-            }
-        }
-        if (switchedToContentsSession.compareAndSet(true, false)) {
-            runCatching { executeOperation(SonyPtpIpProtocol.OP_CLOSE_SESSION) }
-            delay(80L)
-            reopenRemoteSessionLocked()
-        }
-        liveviewInitialized = false
-    }
-
-    private suspend fun reopenRemoteSessionLocked() {
-        val (dualRc, _) = executeOperation(
-            SonyPtpIpProtocol.OP_SDIO_OPEN_SESSION,
-            intArrayOf(1, SonyPtpIpProtocol.FUNCTION_MODE_REMOTE_AND_CONTENTS_TRANSFER)
+        val item = CameraPhotoItem(
+            handle = syntheticHandle,
+            transport = PtpTransportMode.WIFI_PTP_IP,
+            filename = filename,
+            formatCode = info.objectFormat,
+            sizeBytes = writtenBytes,
+            width = info.imagePixWidth,
+            height = info.imagePixHeight,
+            captureDate = SonyPtpIpProtocol.formatCaptureDate(info.captureDate),
+            isRaw = isRaw,
+            isSdram = true,
+            metadataLoaded = true
         )
-        val dualOk = dualRc == SonyPtpIpProtocol.RC_OK ||
-            dualRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_SONY ||
-            dualRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_STD
-        if (!dualOk) {
-            executeOperation(SonyPtpIpProtocol.OP_OPEN_SESSION, intArrayOf(1))
+
+        synchronized(sdramCacheLock) {
+            cachedSdramShots.add(0, CachedSdramShot(item = item, file = cacheFile))
+            while (cachedSdramShots.size > MAX_CACHED_SDRAM_SHOTS) {
+                val evicted = cachedSdramShots.removeAt(cachedSdramShots.lastIndex)
+                runCatching { evicted.file.delete() }
+            }
         }
-        performSdioHandshakeLocked()
-        liveviewInitialized = false
+        return item
+    }
+
+    private fun findCachedSdramShot(handle: Int): CachedSdramShot? {
+        if (handle >= 0) return null
+        return synchronized(sdramCacheLock) {
+            cachedSdramShots.firstOrNull { it.item.handle == handle }
+        }
+    }
+
+    private fun clearCachedSdramShots() {
+        synchronized(sdramCacheLock) {
+            cachedSdramShots.forEach { runCatching { it.file.delete() } }
+            cachedSdramShots.clear()
+        }
+        runCatching {
+            sdramCacheDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private fun readPartialFromLocalFile(file: File, offset: Long, maxBytes: Int): ByteArray {
+        if (!file.exists() || offset < 0L || maxBytes <= 0) {
+            throw IOException("缓存照片不存在或偏移无效")
+        }
+        val fileLen = file.length()
+        if (offset >= fileLen) return ByteArray(0)
+        val toRead = minOf(maxBytes.toLong(), fileLen - offset).toInt()
+        val buf = ByteArray(toRead)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(buf)
+        }
+        return buf
     }
 
     private suspend fun performSdioHandshakeLocked() {
@@ -854,6 +985,7 @@ class AndroidSonyLiveViewController(
         liveViewLoopJob?.cancel()
         eventReaderJob?.cancel()
         closeSocketsAndSshQuietly()
+        clearCachedSdramShots()
         scope.cancel()
     }
 
@@ -1254,25 +1386,15 @@ class AndroidSonyLiveViewController(
         // 3. 启动事件通道读取与心跳保活
         startEventReader(gen, eIn, eOut)
 
-        // 4. OpenSession + Sony SDIO 握手序列（优先尝试双模式 REMOTE_AND_CONTENTS_TRANSFER，失败回退标准 OpenSession）
+        // 4. 标准 OpenSession (0x1002) + Sony SDIO 握手序列（与 v1.2.0 实测兼容索尼 A7C2 的握手流程严格一致）
         _connectionState.value = LiveViewConnectionState.Connecting("正在初始化相机画面...")
         commandMutex.withLock {
-            val (dualRc, _) = executeOperation(
-                SonyPtpIpProtocol.OP_SDIO_OPEN_SESSION,
-                intArrayOf(1, SonyPtpIpProtocol.FUNCTION_MODE_REMOTE_AND_CONTENTS_TRANSFER)
-            )
-            val dualOpened = dualRc == SonyPtpIpProtocol.RC_OK ||
-                dualRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_SONY ||
-                dualRc == SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_STD
-
-            if (!dualOpened) {
-                val (openRc, _) = executeOperation(SonyPtpIpProtocol.OP_OPEN_SESSION, intArrayOf(1))
-                if (openRc != SonyPtpIpProtocol.RC_OK &&
-                    openRc != SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_SONY &&
-                    openRc != SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_STD
-                ) {
-                    throw IOException("打开相机会话失败 (0x${openRc.toString(16).uppercase()})")
-                }
+            val (openRc, _) = executeOperation(SonyPtpIpProtocol.OP_OPEN_SESSION, intArrayOf(1))
+            if (openRc != SonyPtpIpProtocol.RC_OK &&
+                openRc != SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_SONY &&
+                openRc != SonyPtpIpProtocol.RC_SESSION_ALREADY_OPEN_STD
+            ) {
+                throw IOException("打开相机会话失败 (0x${openRc.toString(16).uppercase()})")
             }
 
             performSdioHandshakeLocked()
@@ -1353,13 +1475,16 @@ class AndroidSonyLiveViewController(
             }
             SonyPtpIpProtocol.EVENT_SONY_OBJECT_ADDED_IN_SDRAM -> {
                 sdramAvailable.set(true)
-                _events.tryEmit(
-                    PtpEvent.ObjectAdded(
-                        handle = SonyPtpIpProtocol.SDRAM_IMAGE_HANDLE,
-                        transport = PtpTransportMode.WIFI_PTP_IP,
-                        isSdram = true
-                    )
-                )
+                val gen = sessionGeneration.get()
+                scope.launch {
+                    runCatching {
+                        commandMutex.withLock {
+                            if (sessionGeneration.get() == gen && isConnected) {
+                                drainPendingSdramPhotosLocked(maxCount = 2)
+                            }
+                        }
+                    }
+                }
             }
             SonyPtpIpProtocol.EVENT_SONY_OBJECT_REMOVED_IN_SDRAM -> {
                 sdramAvailable.set(false)
@@ -1764,11 +1889,10 @@ class AndroidSonyLiveViewController(
         liveViewLoopJob = null
         eventReaderJob = null
         closeSocketsAndSshQuietly()
+        clearCachedSdramShots()
         liveviewInitialized = false
         sdramAvailable.set(false)
         liveViewPaused.set(false)
-        contentsTransferActive.set(false)
-        switchedToContentsSession.set(false)
         _latestFrame.value = null
         _fps.value = 0
     }
@@ -1811,9 +1935,9 @@ class AndroidSonyLiveViewController(
         const val AUTO_DISCOVERY_TIMEOUT_MS = 90_000L
         const val MANUAL_CONNECT_RETRY_TIMEOUT_MS = 30_000L
         const val DISCOVERY_RETRY_INTERVAL_MS = 1_000L
-        const val PRIORITY_PROBE_TIMEOUT_MS = 450
-        const val SUBNET_PROBE_TIMEOUT_MS = 350
-        const val SUBNET_SCAN_CONCURRENCY = 48
+        const val PRIORITY_PROBE_TIMEOUT_MS = 1_800
+        const val SUBNET_PROBE_TIMEOUT_MS = 500
+        const val SUBNET_SCAN_CONCURRENCY = 24
         const val SSDP_LISTEN_WINDOW_MS = 650
         const val CONFIRM_PROMPT_DELAY_MS = 350L
         const val PAIRING_CONFIRM_TIMEOUT_MS = 60_000
@@ -1827,5 +1951,6 @@ class AndroidSonyLiveViewController(
         const val STREAM_BUFFER_SIZE = 32 * 1024
         const val MAX_PACKET_SIZE_BYTES = 10_000_000
         const val MAX_STREAM_PACKET_SIZE_BYTES = 256 * 1024 * 1024
+        const val MAX_CACHED_SDRAM_SHOTS = 30
     }
 }

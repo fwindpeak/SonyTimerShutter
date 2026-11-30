@@ -38,7 +38,10 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         if (results.values.all { it }) {
-            viewModel.refreshScan()
+            viewModel.autoConnectKnownDevices()
+            if (viewModel.uiState.value.showCameraPicker) {
+                viewModel.refreshScan()
+            }
         }
     }
 
@@ -141,6 +144,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::remoteShutterTrigger.isInitialized) {
             remoteShutterTrigger.setForeground(true)
+        }
+        if (::viewModel.isInitialized) {
+            viewModel.autoConnectKnownDevices()
         }
     }
 

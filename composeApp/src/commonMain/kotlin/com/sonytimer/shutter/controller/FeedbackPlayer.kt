@@ -52,4 +52,10 @@ interface TimerPreferences {
 
     fun getPtpClientGuid(): String = ""
     fun setPtpClientGuid(guidHex: String) {}
+
+    fun getLastBleCameraAddress(): String = ""
+    fun setLastBleCameraAddress(address: String) {}
+
+    fun hasConnectedWifiBefore(): Boolean = false
+    fun setHasConnectedWifiBefore(connected: Boolean) {}
 }

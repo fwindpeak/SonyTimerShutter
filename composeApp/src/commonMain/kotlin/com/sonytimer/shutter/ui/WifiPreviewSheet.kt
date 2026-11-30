@@ -291,7 +291,7 @@ fun WifiPreviewSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (showManualIp) "收起手动输入 IP ▴" else "自动搜不到？手动输入 IP ▾",
+                        text = if (showManualIp) "收起手动输入 IP ▴" else "手动指定 IP 直连 (如 192.168.122.1) ▾",
                         fontSize = 12.sp,
                         color = Color(0xFF9CA3AF)
                     )

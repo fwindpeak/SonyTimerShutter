@@ -25,6 +25,7 @@ interface CameraBleController {
 
     fun startScan()
     fun stopScan()
+    fun autoConnectBonded(preferredAddress: String? = null) {}
     fun connect(camera: DiscoveredCamera)
     fun disconnect()
 

@@ -86,9 +86,10 @@ class AndroidCameraGalleryController(
         withContext(Dispatchers.IO) {
             val transport = resolveTransport(item.transport)
             val cacheKey = item.stableKey
+            val cacheable = !item.isSdram || item.handle < 0
 
-            val cachedThumb = if (!item.isSdram) thumbnailCache.get(cacheKey) else null
-            val cachedMeta = if (!item.isSdram) metadataCache.get(cacheKey) else null
+            val cachedThumb = if (cacheable) thumbnailCache.get(cacheKey) else null
+            val cachedMeta = if (cacheable) metadataCache.get(cacheKey) else null
             if (cachedThumb != null && cachedMeta != null && cachedMeta.metadataLoaded) {
                 return@withContext Result.success(
                     PhotoThumbnailResult(updatedItem = cachedMeta, thumbnail = cachedThumb)
@@ -96,11 +97,11 @@ class AndroidCameraGalleryController(
             }
 
             runCatching {
-                val resolvedItem = if (item.metadataLoaded && !item.isSdram) {
+                val resolvedItem = if (item.metadataLoaded && cacheable) {
                     item
                 } else {
                     transport.getObjectInfo(item).getOrDefault(item).also { updated ->
-                        if (!updated.isSdram && updated.metadataLoaded) {
+                        if (cacheable && updated.metadataLoaded) {
                             metadataCache.put(cacheKey, updated)
                         }
                     }
@@ -137,7 +138,7 @@ class AndroidCameraGalleryController(
                     )
                 }
 
-                if (bitmap != null && !resolvedItem.isSdram) {
+                if (bitmap != null && cacheable) {
                     thumbnailCache.put(cacheKey, bitmap)
                 }
 
@@ -148,7 +149,8 @@ class AndroidCameraGalleryController(
     override suspend fun loadLargePreview(item: CameraPhotoItem): Result<ImageBitmap> =
         withContext(Dispatchers.IO) {
             val cacheKey = item.stableKey
-            if (!item.isSdram) {
+            val cacheable = !item.isSdram || item.handle < 0
+            if (cacheable) {
                 largePreviewCache.get(cacheKey)?.let { return@withContext Result.success(it) }
             }
 
@@ -179,7 +181,7 @@ class AndroidCameraGalleryController(
                 }
 
                 val result = bitmap ?: throw IOException("无法加载高清预览图")
-                if (!enriched.isSdram) {
+                if (cacheable) {
                     largePreviewCache.put(cacheKey, result)
                 }
                 result

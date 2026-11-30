@@ -97,6 +97,22 @@ class AndroidTimerPreferences(context: Context) : TimerPreferences {
         prefs.edit().putString(KEY_PTP_CLIENT_GUID, guidHex).apply()
     }
 
+    override fun getLastBleCameraAddress(): String {
+        return prefs.getString(KEY_LAST_BLE_ADDRESS, "").orEmpty()
+    }
+
+    override fun setLastBleCameraAddress(address: String) {
+        prefs.edit().putString(KEY_LAST_BLE_ADDRESS, address).apply()
+    }
+
+    override fun hasConnectedWifiBefore(): Boolean {
+        return prefs.getBoolean(KEY_HAS_CONNECTED_WIFI, false)
+    }
+
+    override fun setHasConnectedWifiBefore(connected: Boolean) {
+        prefs.edit().putBoolean(KEY_HAS_CONNECTED_WIFI, connected).apply()
+    }
+
     private companion object {
         const val KEY_TIMER_SECONDS = "timer_seconds"
         const val KEY_BURST_ENABLED = "burst_enabled"
@@ -109,5 +125,7 @@ class AndroidTimerPreferences(context: Context) : TimerPreferences {
         const val KEY_PREVIEW_MIRRORED = "preview_mirrored"
         const val KEY_REMOTE_TRIGGER_ENABLED = "remote_trigger_enabled"
         const val KEY_PTP_CLIENT_GUID = "ptp_client_guid"
+        const val KEY_LAST_BLE_ADDRESS = "last_ble_camera_address"
+        const val KEY_HAS_CONNECTED_WIFI = "has_connected_wifi_before"
     }
 }

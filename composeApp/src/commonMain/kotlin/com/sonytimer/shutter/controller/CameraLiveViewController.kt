@@ -37,6 +37,7 @@ interface CameraLiveViewController {
 
     fun detectWifiGatewayIp(): String?
     fun autoConnect(preferredHost: String? = null)
+    fun autoConnectQuietly(preferredHost: String? = null) {}
     fun connect(config: WifiCameraConfig)
     fun disconnect()
     fun setLiveViewPaused(paused: Boolean) {}

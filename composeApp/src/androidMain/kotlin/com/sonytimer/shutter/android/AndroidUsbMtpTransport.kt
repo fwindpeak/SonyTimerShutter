@@ -5,15 +5,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.mtp.MtpConstants
 import android.mtp.MtpDevice
-import android.mtp.MtpEvent
+import android.mtp.MtpObjectInfo
 import android.os.Build
-import android.os.CancellationSignal
-import android.os.OperationCanceledException
 import androidx.core.content.ContextCompat
 import com.sonytimer.shutter.controller.CameraPhotoItem
 import com.sonytimer.shutter.controller.GalleryListResult
@@ -21,20 +20,18 @@ import com.sonytimer.shutter.controller.PtpEvent
 import com.sonytimer.shutter.controller.PtpTransportMode
 import com.sonytimer.shutter.controller.UsbConnectionState
 import com.sonytimer.shutter.protocol.SonyPtpIpProtocol
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -86,10 +83,7 @@ class AndroidUsbMtpTransport(
     private var usbConnection: UsbDeviceConnection? = null
     @Volatile
     private var mtpDevice: MtpDevice? = null
-    @Volatile
-    private var eventSignal: CancellationSignal? = null
 
-    private var eventLoopJob: Job? = null
     private var receiverRegistered = false
 
     private val usbReceiver = object : BroadcastReceiver() {
@@ -168,88 +162,215 @@ class AndroidUsbMtpTransport(
         val device = mtpDevice ?: return@withContext Result.failure(IllegalStateException("USB 相机未连接"))
         runCatching {
             mtpMutex.withLock {
-                val storageIds = device.storageIds ?: intArrayOf()
+                // 索尼 A7C2 刚插入 USB 处于 MTP 初始化阶段时 storageIds 可能短暂为空，短暂重试等待存储卡挂载就绪
+                var storageIds = device.storageIds ?: intArrayOf()
+                var attempts = 0
+                while (storageIds.isEmpty() && attempts < STORAGE_READY_RETRIES) {
+                    delay(STORAGE_READY_RETRY_DELAY_MS)
+                    storageIds = device.storageIds ?: intArrayOf()
+                    attempts++
+                }
+
                 if (storageIds.isEmpty()) {
                     return@withLock GalleryListResult(
                         photos = emptyList(),
-                        notice = "未检测到相机存储卡，请确认已插入存储卡且相机 USB 模式为「MTP」。"
+                        notice = "未检测到相机存储卡，请确认已插入存储卡且相机 USB 连接模式为「影像传输(MTP)」。"
                     )
                 }
 
-                val collectedHandles = LinkedHashSet<Int>()
-                for (storageId in storageIds) {
-                    // 同时拉取全格式对象（包含 JPG / ARW RAW / HEIF），避免仅拉 JPG 导致 RAW 不可见
-                    val allHandles = device.getObjectHandles(storageId, 0, 0)
-                    if (allHandles != null && allHandles.isNotEmpty()) {
-                        for (h in allHandles) {
-                            collectedHandles.add(h)
-                        }
-                    } else {
-                        val jpegHandles = device.getObjectHandles(storageId, MtpConstants.FORMAT_EXIF_JPEG, 0)
-                        if (jpegHandles != null) {
-                            for (h in jpegHandles) {
-                                collectedHandles.add(h)
-                            }
-                        }
-                        val arwHandles = device.getObjectHandles(storageId, SonyPtpIpProtocol.FORMAT_SONY_ARW, 0)
-                        if (arwHandles != null) {
-                            for (h in arwHandles) {
-                                collectedHandles.add(h)
-                            }
-                        }
-                    }
-                }
-
-                // 句柄倒序（最新拍摄排在最前面），并过滤掉目录（FORMAT_ASSOCIATION）与非图片文件
-                val items = ArrayList<CameraPhotoItem>()
-                for (handle in collectedHandles.toList().asReversed()) {
-                    if (items.size >= maxItems) break
-                    val info = runCatching { device.getObjectInfo(handle) }.getOrNull()
-                    if (info != null) {
-                        if (info.format == MtpConstants.FORMAT_ASSOCIATION) continue
-                        val name = info.name.orEmpty()
-                        if (!SonyPtpIpProtocol.isImageFormat(info.format, name)) continue
-                        val size = info.compressedSizeLong.takeIf { it > 0L } ?: info.compressedSize.toLong()
-                        val captureDate = when {
-                            info.dateCreated > 0L -> formatEpochMillis(info.dateCreated)
-                            info.dateModified > 0L -> formatEpochMillis(info.dateModified)
-                            else -> ""
-                        }
-                        items.add(
-                            CameraPhotoItem(
-                                handle = handle,
-                                transport = PtpTransportMode.USB_MTP,
-                                filename = name,
-                                formatCode = info.format,
-                                sizeBytes = size.coerceAtLeast(0L),
-                                width = info.imagePixWidth,
-                                height = info.imagePixHeight,
-                                captureDate = captureDate,
-                                isRaw = SonyPtpIpProtocol.isRawFormat(info.format, name),
-                                metadataLoaded = true
-                            )
-                        )
-                    } else {
-                        items.add(
-                            CameraPhotoItem(
-                                handle = handle,
-                                transport = PtpTransportMode.USB_MTP,
-                                formatCode = SonyPtpIpProtocol.FORMAT_ALL,
-                                metadataLoaded = false
-                            )
-                        )
-                    }
-                }
-
                 val isDummyOnly = storageIds.all { it == SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
-                val notice = if (items.isEmpty() && isDummyOnly) {
-                    "当前 USB 连接处于「电脑遥控」模式，无法读取存储卡全部照片。请将相机 USB 连接模式切换为「MTP」后重新插拔数据线。"
+                if (isDummyOnly) {
+                    return@withLock GalleryListResult(
+                        photos = emptyList(),
+                        notice = "当前相机 USB 处于「电脑遥控」模式，无法直接读取存储卡照片。请在相机 MENU → 设置 → USB → USB连接模式 切换为「影像传输(MTP)」后重新插拔数据线。"
+                    )
+                }
+
+                val realStorages = storageIds.filter { it != SonyPtpIpProtocol.STORAGE_REMOTE_DUMMY }
+                val items = ArrayList<CameraPhotoItem>()
+                val seenHandles = HashSet<Int>()
+
+                // 阶段 1：标准 MTP 目录树遍历（根目录 -1 -> DCIM -> 100MSDCF/101MSDCF 倒序）
+                // 索尼 A7C2 等新机身在 MTP 模式下，getObjectHandles(storageId, 0, 0) 可能返回空或仅返回顶层目录，
+                // 通过根目录 (-1) 精确遍历 DCIM 可兼顾兼容性与速度，并跳过 PRIVATE/M4ROOT 等视频目录。
+                for (storageId in realStorages) {
+                    if (items.size >= maxItems) break
+                    collectPhotosFromDirectoryTree(
+                        device = device,
+                        storageId = storageId,
+                        maxItems = maxItems,
+                        seenHandles = seenHandles,
+                        out = items
+                    )
+                }
+
+                // 阶段 2：兜底平面查询（兼容少数不支持 parent=-1 的机身）
+                if (items.isEmpty()) {
+                    val flatHandles = LinkedHashSet<Int>()
+                    for (storageId in realStorages) {
+                        device.getObjectHandles(storageId, MtpConstants.FORMAT_EXIF_JPEG, 0)?.forEach {
+                            flatHandles.add(it)
+                        }
+                        device.getObjectHandles(storageId, SonyPtpIpProtocol.FORMAT_SONY_ARW, 0)?.forEach {
+                            flatHandles.add(it)
+                        }
+                        if (flatHandles.isEmpty()) {
+                            device.getObjectHandles(storageId, 0, 0)?.forEach {
+                                flatHandles.add(it)
+                            }
+                        }
+                    }
+
+                    for (handle in flatHandles.toList().asReversed()) {
+                        if (items.size >= maxItems) break
+                        if (!seenHandles.add(handle)) continue
+                        val info = runCatching { device.getObjectInfo(handle) }.getOrNull() ?: continue
+                        val photo = toCameraPhotoItemOrNull(handle, info) ?: continue
+                        items.add(photo)
+                    }
+                }
+
+                val notice = if (items.isEmpty()) {
+                    "存储卡中未找到可显示的 JPG/RAW 照片。请确认相机处于「影像传输(MTP)」模式，且存储卡 DCIM 目录内已有照片。"
                 } else {
                     null
                 }
                 GalleryListResult(photos = items, notice = notice)
             }
         }
+    }
+
+    private fun collectPhotosFromDirectoryTree(
+        device: MtpDevice,
+        storageId: Int,
+        maxItems: Int,
+        seenHandles: MutableSet<Int>,
+        out: MutableList<CameraPhotoItem>
+    ) {
+        val rootHandles = device.getObjectHandles(storageId, 0, MTP_PARENT_ROOT) ?: return
+        if (rootHandles.isEmpty()) return
+
+        data class FolderEntry(val handle: Int, val name: String)
+
+        val priorityFolders = ArrayList<FolderEntry>()
+        val otherFolders = ArrayList<FolderEntry>()
+
+        for (handle in rootHandles) {
+            val info = runCatching { device.getObjectInfo(handle) }.getOrNull() ?: continue
+            val name = info.name.orEmpty()
+            if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
+                val upper = name.uppercase(Locale.US)
+                if (upper in IGNORED_ROOT_FOLDERS) continue
+                if (upper == "DCIM") {
+                    priorityFolders.add(FolderEntry(handle, name))
+                } else {
+                    otherFolders.add(FolderEntry(handle, name))
+                }
+            } else {
+                if (out.size < maxItems && seenHandles.add(handle)) {
+                    toCameraPhotoItemOrNull(handle, info)?.let(out::add)
+                }
+            }
+        }
+
+        // 先扫 DCIM，若 DCIM 内已有照片则不再扫描其他无关目录
+        for (folder in priorityFolders) {
+            if (out.size >= maxItems) return
+            traverseFolderRecursive(
+                device = device,
+                storageId = storageId,
+                folderHandle = folder.handle,
+                depth = 1,
+                maxItems = maxItems,
+                seenHandles = seenHandles,
+                out = out
+            )
+        }
+        if (out.isNotEmpty()) return
+
+        for (folder in otherFolders.sortedByDescending { it.name }) {
+            if (out.size >= maxItems) return
+            traverseFolderRecursive(
+                device = device,
+                storageId = storageId,
+                folderHandle = folder.handle,
+                depth = 1,
+                maxItems = maxItems,
+                seenHandles = seenHandles,
+                out = out
+            )
+        }
+    }
+
+    private fun traverseFolderRecursive(
+        device: MtpDevice,
+        storageId: Int,
+        folderHandle: Int,
+        depth: Int,
+        maxItems: Int,
+        seenHandles: MutableSet<Int>,
+        out: MutableList<CameraPhotoItem>
+    ) {
+        if (depth > MAX_FOLDER_DEPTH || out.size >= maxItems) return
+        val children = device.getObjectHandles(storageId, 0, folderHandle) ?: return
+        if (children.isEmpty()) return
+
+        val subFolders = ArrayList<Pair<Int, String>>()
+        // 句柄倒序（最新拍摄的文件通常具有更大的句柄）
+        for (idx in children.lastIndex downTo 0) {
+            if (out.size >= maxItems) return
+            val handle = children[idx]
+            val info = runCatching { device.getObjectInfo(handle) }.getOrNull() ?: continue
+            if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
+                subFolders.add(handle to info.name.orEmpty())
+            } else if (seenHandles.add(handle)) {
+                toCameraPhotoItemOrNull(handle, info)?.let(out::add)
+            }
+        }
+
+        // 子目录按名称倒序遍历（如 102MSDCF -> 101MSDCF -> 100MSDCF），最新拍摄排最前
+        for ((subHandle, _) in subFolders.sortedByDescending { it.second }) {
+            if (out.size >= maxItems) return
+            traverseFolderRecursive(
+                device = device,
+                storageId = storageId,
+                folderHandle = subHandle,
+                depth = depth + 1,
+                maxItems = maxItems,
+                seenHandles = seenHandles,
+                out = out
+            )
+        }
+    }
+
+    private fun toCameraPhotoItemOrNull(handle: Int, info: MtpObjectInfo): CameraPhotoItem? {
+        if (info.format == MtpConstants.FORMAT_ASSOCIATION) return null
+        val name = info.name.orEmpty()
+        if (!SonyPtpIpProtocol.isImageFormat(info.format, name)) return null
+        val size = resolveObjectSize(info)
+        val captureDate = when {
+            info.dateCreated > 0L -> formatEpochMillis(info.dateCreated)
+            info.dateModified > 0L -> formatEpochMillis(info.dateModified)
+            else -> ""
+        }
+        return CameraPhotoItem(
+            handle = handle,
+            transport = PtpTransportMode.USB_MTP,
+            filename = name,
+            formatCode = info.format,
+            sizeBytes = size,
+            width = info.imagePixWidth,
+            height = info.imagePixHeight,
+            captureDate = captureDate,
+            isRaw = SonyPtpIpProtocol.isRawFormat(info.format, name),
+            metadataLoaded = true
+        )
+    }
+
+    private fun resolveObjectSize(info: MtpObjectInfo): Long {
+        val longSize = info.compressedSizeLong
+        if (longSize > 0L) return longSize
+        return info.compressedSize.toLong() and 0xFFFFFFFFL
     }
 
     override suspend fun getObjectInfo(item: CameraPhotoItem): Result<CameraPhotoItem> = withContext(Dispatchers.IO) {
@@ -259,7 +380,7 @@ class AndroidUsbMtpTransport(
                 val info = device.getObjectInfo(item.handle)
                     ?: throw IOException("无法读取照片信息 (#${item.handle})")
                 val name = info.name.orEmpty()
-                val size = info.compressedSizeLong.takeIf { it > 0L } ?: info.compressedSize.toLong()
+                val size = resolveObjectSize(info)
                 val captureDate = if (info.dateCreated > 0L) {
                     formatEpochMillis(info.dateCreated)
                 } else if (info.dateModified > 0L) {
@@ -332,11 +453,11 @@ class AndroidUsbMtpTransport(
 
                 // 回退：部分机身/格式若 importFile 返回 false，则通过 getObject 读取
                 val objInfo = device.getObjectInfo(item.handle)
-                val objSize = objInfo?.compressedSize ?: item.sizeBytes.toInt()
-                if (objSize <= 0 || objSize > MAX_FALLBACK_IN_MEMORY_BYTES) {
+                val objSizeLong = objInfo?.let(::resolveObjectSize) ?: item.sizeBytes
+                if (objSizeLong <= 0L || objSizeLong > MAX_FALLBACK_IN_MEMORY_BYTES) {
                     throw IOException("USB 导入原图失败，请确认相机未进入休眠")
                 }
-                val bytes = device.getObject(item.handle, objSize)
+                val bytes = device.getObject(item.handle, objSizeLong.toInt())
                     ?: throw IOException("USB 读取原图失败")
                 FileOutputStream(destFile).use { it.write(bytes) }
                 val actualSize = bytes.size.toLong()
@@ -350,8 +471,6 @@ class AndroidUsbMtpTransport(
 
     fun release() {
         unregisterReceiver()
-        runCatching { eventSignal?.cancel() }
-        eventLoopJob?.cancel()
         runCatching { mtpDevice?.close() }
         runCatching { usbConnection?.close() }
         mtpDevice = null
@@ -400,27 +519,56 @@ class AndroidUsbMtpTransport(
                 closeSessionLocked(emitDisconnected = false, reason = null)
                 _usbState.value = UsbConnectionState.Connecting(label)
 
-                val connection = manager.openDevice(device)
-                if (connection == null) {
-                    _usbState.value = UsbConnectionState.Error("无法打开 USB 设备连接，请重新插拔数据线")
+                if (!hasMtpOrPtpInterface(device)) {
+                    _usbState.value = UsbConnectionState.Error(
+                        "检测到索尼相机当前 USB 模式不是 MTP（可能为大容量存储 MSC 或 USB 流式传输）。" +
+                            "请在相机 MENU → 设置 → USB → USB连接模式 设为「影像传输(MTP)」后重新插拔数据线。"
+                    )
                     return@withLock
                 }
 
-                val mtp = MtpDevice(device)
-                val opened = runCatching { mtp.open(connection) }.getOrDefault(false)
-                if (!opened) {
-                    runCatching { mtp.close() }
-                    runCatching { connection.close() }
+                var openedConnection: UsbDeviceConnection? = null
+                var openedMtp: MtpDevice? = null
+                for (attempt in 1..MTP_OPEN_RETRIES) {
+                    val connection = manager.openDevice(device)
+                    if (connection == null) {
+                        if (attempt < MTP_OPEN_RETRIES) {
+                            delay(MTP_OPEN_RETRY_DELAY_MS)
+                            continue
+                        }
+                        _usbState.value = UsbConnectionState.Error("无法打开 USB 设备连接，请重新插拔数据线")
+                        return@withLock
+                    }
+
+                    val mtp = MtpDevice(device)
+                    val opened = runCatching { mtp.open(connection) }.getOrDefault(false)
+                    if (opened) {
+                        openedConnection = connection
+                        openedMtp = mtp
+                        break
+                    } else {
+                        runCatching { mtp.close() }
+                        runCatching { connection.close() }
+                        if (attempt < MTP_OPEN_RETRIES) {
+                            delay(MTP_OPEN_RETRY_DELAY_MS)
+                        }
+                    }
+                }
+
+                val finalConnection = openedConnection
+                val finalMtp = openedMtp
+                if (finalConnection == null || finalMtp == null) {
                     _usbState.value = UsbConnectionState.Error(
-                        "MTP 会话打开失败，请确认相机 USB 连接模式为「MTP」或「电脑遥控」且未被其他 App 占用"
+                        "MTP 会话打开失败。请确认相机 MENU → 设置 → USB → USB连接模式 为「影像传输(MTP)」，" +
+                            "USB LUN 设置为「单一」，且未被系统相册或 Creators' App 占用后重新插拔。"
                     )
                     return@withLock
                 }
 
                 activeDevice = device
-                usbConnection = connection
-                mtpDevice = mtp
-                val productName = runCatching { mtp.deviceInfo?.model }
+                usbConnection = finalConnection
+                mtpDevice = finalMtp
+                val productName = runCatching { finalMtp.deviceInfo?.model }
                     .getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: label
@@ -428,64 +576,11 @@ class AndroidUsbMtpTransport(
                     deviceName = device.deviceName,
                     productName = productName
                 )
-                startUsbEventLoop(mtp)
-            }
-        }
-    }
-
-    private fun startUsbEventLoop(device: MtpDevice) {
-        eventLoopJob?.cancel()
-        val signal = CancellationSignal()
-        eventSignal = signal
-        eventLoopJob = scope.launch {
-            try {
-                while (isActive && mtpDevice === device) {
-                    val event = try {
-                        device.readEvent(signal)
-                    } catch (_: OperationCanceledException) {
-                        break
-                    } catch (_: IOException) {
-                        break
-                    } ?: continue
-
-                    when (event.eventCode) {
-                        MtpEvent.EVENT_OBJECT_ADDED -> {
-                            val handle = runCatching { event.objectHandle }.getOrNull() ?: continue
-                            _events.tryEmit(
-                                PtpEvent.ObjectAdded(
-                                    handle = handle,
-                                    transport = PtpTransportMode.USB_MTP,
-                                    isSdram = false
-                                )
-                            )
-                        }
-                        MtpEvent.EVENT_OBJECT_REMOVED -> {
-                            val handle = runCatching { event.objectHandle }.getOrNull() ?: continue
-                            _events.tryEmit(
-                                PtpEvent.ObjectRemoved(
-                                    handle = handle,
-                                    transport = PtpTransportMode.USB_MTP
-                                )
-                            )
-                        }
-                        MtpEvent.EVENT_STORE_ADDED,
-                        MtpEvent.EVENT_STORE_REMOVED -> {
-                            _events.tryEmit(PtpEvent.StorageChanged(PtpTransportMode.USB_MTP))
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
             }
         }
     }
 
     private fun closeSessionLocked(emitDisconnected: Boolean, reason: String?) {
-        runCatching { eventSignal?.cancel() }
-        eventSignal = null
-        eventLoopJob?.cancel()
-        eventLoopJob = null
-
         runCatching { mtpDevice?.close() }
         runCatching { usbConnection?.close() }
         mtpDevice = null
@@ -533,6 +628,19 @@ class AndroidUsbMtpTransport(
         return device.vendorId == SONY_USB_VENDOR_ID
     }
 
+    private fun hasMtpOrPtpInterface(device: UsbDevice): Boolean {
+        if (device.interfaceCount == 0) return true
+        for (i in 0 until device.interfaceCount) {
+            val intf = device.getInterface(i)
+            if (intf.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE ||
+                intf.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun formatEpochMillis(epochMs: Long): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
         return sdf.format(Date(epochMs))
@@ -542,5 +650,20 @@ class AndroidUsbMtpTransport(
         const val SONY_USB_VENDOR_ID: Int = 0x054C // 1356
         private const val ACTION_USB_PERMISSION = "com.sonytimer.shutter.USB_PERMISSION"
         private const val MAX_FALLBACK_IN_MEMORY_BYTES = 64 * 1024 * 1024
+        private const val MTP_PARENT_ROOT = -1 // 0xFFFFFFFF: MTP 规范根目录句柄
+        private const val MAX_FOLDER_DEPTH = 4
+        private const val MTP_OPEN_RETRIES = 3
+        private const val MTP_OPEN_RETRY_DELAY_MS = 450L
+        private const val STORAGE_READY_RETRIES = 4
+        private const val STORAGE_READY_RETRY_DELAY_MS = 500L
+        private val IGNORED_ROOT_FOLDERS = setOf(
+            "PRIVATE",
+            "AVF_INFO",
+            "M4ROOT",
+            "MP_ROOT",
+            "SYSTEM",
+            "SONY",
+            "MISC"
+        )
     }
 }
