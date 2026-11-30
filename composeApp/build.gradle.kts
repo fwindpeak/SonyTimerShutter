@@ -51,11 +51,11 @@ android {
     val appVersionName = providers.gradleProperty("appVersionName")
         .orNull
         ?.takeIf { it.isNotBlank() }
-        ?: "1.3.1"
+        ?: "1.3.2"
     val appVersionCode = providers.gradleProperty("appVersionCode")
         .orNull
         ?.toIntOrNull()
-        ?: 10301
+        ?: 10302
 
     val releaseStoreFile = providers.environmentVariable("SIGNING_STORE_FILE").orNull?.takeIf { it.isNotBlank() }
     val releaseStorePassword = providers.environmentVariable("SIGNING_STORE_PASSWORD").orNull?.takeIf { it.isNotBlank() }
